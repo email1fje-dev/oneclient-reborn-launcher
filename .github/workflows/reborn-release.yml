@@ -1,0 +1,187 @@
+name: OneClient Reborn Release
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/reborn-release.yml"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: oneclient-reborn-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build ${{ matrix.label }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Windows x64
+            runner: windows-latest
+            target: ""
+            formats: nsis
+            output: target/release/*-setup.exe
+          - label: Linux x64
+            runner: ubuntu-22.04
+            target: ""
+            formats: deb,appimage
+            output: |
+              target/release/*.deb
+              target/release/*.AppImage
+          - label: macOS Apple Silicon
+            runner: macos-latest
+            target: aarch64-apple-darwin
+            formats: app,dmg
+            output: target/aarch64-apple-darwin/release/*.dmg
+          - label: macOS Intel
+            runner: macos-latest
+            target: x86_64-apple-darwin
+            formats: app,dmg
+            output: target/x86_64-apple-darwin/release/*.dmg
+
+    steps:
+      - name: Checkout current source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - name: Setup Rust
+        uses: ./.github/actions/setup-rust
+        with:
+          target: ${{ matrix.target }}
+          save-cache: true
+          restore-cache: true
+
+      - name: Install Linux build dependencies
+        if: matrix.runner == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config clang python3 \
+            libfontconfig-dev libfreetype-dev \
+            libgl1-mesa-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libdbus-1-dev \
+            libfuse2
+
+      - name: Install cargo-packager
+        uses: ./.github/actions/install-cargo-tool
+        with:
+          tool: cargo-packager
+          version: 0.11.8
+
+      - name: Prepare Windows runtime
+        if: matrix.runner == 'windows-latest'
+        shell: bash
+        run: python distribution/windows/bundle-crt.py --arch x64
+
+      - name: Prepare Linux AppImage
+        if: matrix.runner == 'ubuntu-22.04'
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$HOME/.cache/.cargo-packager/AppImage"
+          mkdir -p "$dir"
+          curl -fsSL -o "$dir/AppRun-x86_64" https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64
+          chmod 755 "$dir/AppRun-x86_64"
+
+      - name: Compile macOS icon catalog
+        if: startsWith(matrix.runner, 'macos')
+        run: |
+          set -euo pipefail
+          out="packages/oneclient_app/icons/generated"
+          mkdir -p "$out"
+          xcrun actool packages/oneclient_app/icons/OneClient.icon \
+            --compile "$out" \
+            --app-icon OneClient \
+            --output-partial-info-plist "$out/partial.plist" \
+            --platform macosx \
+            --minimum-deployment-target 26.0 \
+            --errors --warnings --notices
+          rm -f "$out/OneClient.icns"
+          test -f "$out/Assets.car"
+
+      - name: Build OneClient
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "${{ matrix.target }}" ]; then
+            cargo build --release --bin oneclient_app --target "${{ matrix.target }}"
+          else
+            cargo build --release --bin oneclient_app
+          fi
+
+      - name: Package installer
+        shell: bash
+        env:
+          CI: "true"
+        run: |
+          set -euo pipefail
+          if [ -n "${{ matrix.target }}" ]; then
+            cargo packager --release --formats "${{ matrix.formats }}" --target "${{ matrix.target }}" --verbose
+          else
+            cargo packager --release --formats "${{ matrix.formats }}" --verbose
+          fi
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: oneclient-reborn-${{ matrix.label }}
+          path: ${{ matrix.output }}
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all installers
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+          RUN_NUMBER: ${{ github.run_number }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(sed -n -E '/^\[workspace\.package\]/,/^\[/ s/^version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' Cargo.toml | head -n1)"
+          if [ -z "$VERSION" ]; then
+            echo "::error::Could not read workspace version from Cargo.toml"
+            exit 1
+          fi
+          TAG="reborn-v${VERSION}-build.${RUN_NUMBER}"
+          test -n "$(find dist -maxdepth 1 -type f -print -quit)" || {
+            echo "::error::No installer files were downloaded"
+            exit 1
+          }
+          cat > release-notes.md <<EOF
+          ## OneClient Reborn v${VERSION}
+
+          Built from commit ${COMMIT_SHA}.
+
+          - Windows x64 installer
+          - Linux x64 DEB and AppImage
+          - macOS Apple Silicon and Intel DMG
+          - Includes the offline-account profile support present in this source revision.
+
+          **Important:** Offline-account mode does not remove Microsoft/Minecraft ownership checks on authenticated online servers. Internet access may still be needed to download game versions, Java, libraries, and assets; offline play depends on the required files already being available locally.
+
+          These community builds are unsigned.
+          EOF
+          gh release create "$TAG" dist/* \
+            --target "$COMMIT_SHA" \
+            --title "OneClient Reborn v${VERSION} (Build ${RUN_NUMBER})" \
+            --notes-file release-notes.md \
+            --latest
