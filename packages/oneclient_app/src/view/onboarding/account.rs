@@ -4,7 +4,7 @@ use oneclient_auth::MinecraftAccount;
 
 use crate::components::{Avatar, Button, Icon, IconType, TextInput, use_microsoft_login};
 use crate::hooks::{
-    AddOfflineAccountKeys, mutation_is_pending, try_default_account, use_add_offline_account,
+    AddOfflineAccountKeys, mutation_is_running, try_default_account, use_add_offline_account,
     use_current_account,
 };
 use crate::i18n::t;
@@ -31,7 +31,7 @@ impl Component for OnboardingAccount {
 
         let offline_name = offline_username.read().trim().to_string();
         let offline_valid = oneclient_auth::validate_offline_username(&offline_name).is_ok();
-        let offline_pending = mutation_is_pending(&add_offline);
+        let offline_pending = mutation_is_running(&add_offline);
         let offline_error = match &*add_offline.read().state() {
             MutationStateData::Settled { res: Err(err), .. } => Some(err.to_string()),
             MutationStateData::Loading { res: Some(Err(err)) } => Some(err.to_string()),
